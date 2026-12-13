@@ -11,6 +11,62 @@ def page(body):
     return Mock(status_code=200, content=("<script>var winduid='42';</script>" + body).encode())
 
 
+class ProxySettings(unittest.TestCase):
+    def test_route(self):
+        env = 'http://env.invalid:8080'
+        explicit = 'http://user:pass@proxy.invalid:7890'
+        with patch.dict(os.environ, {'HTTPS_PROXY': env}, clear=True):
+            for value, expected in [('', env), ('env', env), ('direct', None), (explicit, explicit),
+                                    ('https://proxy.invalid:3128', 'https://proxy.invalid:3128')]:
+                with self.subTest(value=value), task.requests.Session() as session:
+                    task._configure_proxy(session, value)
+                    with patch.object(session, 'send') as send:
+                        for url in (task.HOME, task.PUNCH, task.SHOP, task.PAY, task.BOX):
+                            session.get(url)
+                            self.assertEqual(send.call_args.kwargs['proxies'].get('https'), expected)
+
+    def test_invalid_proxy(self):
+        for proxy in ['host:7890', 'http://host:65536', 'http://mysecret@[bad:80', 'http://host:80/path']:
+            with patch.object(task.requests.Session, 'send') as send:
+                result = task.run({'settings': {'cookie': 'test=1', 'proxy': proxy}})
+                send.assert_not_called()
+                self.assertFalse(result['ok'])
+                self.assertNotIn('mysecret', result['detail'])
+
+    def test_failure_does_not_leak_or_retry(self):
+        with patch.object(task.requests.Session, 'send', side_effect=task.requests.exceptions.ProxyError('mysecret')) as send:
+            result = task.run({'settings': {'cookie': 'test=1', 'proxy': 'http://u:mysecret@localhost:7890'}})
+            send.assert_called_once()
+            self.assertIn('代理连接失败', result['detail'])
+            self.assertNotIn('mysecret', result['detail'])
+
+
+class LoginState(unittest.TestCase):
+    def check_home(self, html, status=200):
+        session = Mock()
+        session.get.return_value = Mock(status_code=status, headers={}, content=html.encode())
+        return task._home(session)
+
+    def test_logged_in(self):
+        button = '<button class="card card_old" disabled>每日打卡</button>'
+        for script in ["var winduid = '42';", 'window.winduid=42;', 'let winduid="42";']:
+            self.assertEqual(self.check_home(f'<script>{script}</script>'+button).uid, 42)
+        links = '<a class="fr appMenu" href="u/42">我的空间</a><a href="login.php?action=quit&verify=x">退出</a>'
+        self.assertEqual(self.check_home(links+button).uid, 42)
+        with self.assertRaisesRegex(ValueError, '不一致'):
+            self.check_home('<script>var winduid=7;</script>'+links+button)
+
+    def test_diagnostics(self):
+        for html, status, expected in [('<title>Just a moment...</title>', 200, '访问验证'),
+                                       ('<title>Just a moment...</title>', 403, '访问验证'),
+                                       ('<script>var winduid=0;</script>', 200, '游客'),
+                                       ('<div class="tip-content">请先登录</div>', 200, '登录页'),
+                                       ('<div class="tip-content">提示</div>', 200, '站点提示页'),
+                                       ('<a href="u/42">其他用户</a>', 200, '未知页面')]:
+            with self.assertRaisesRegex(ValueError, expected):
+                self.check_home(html, status)
+
+
 def pay(n, mb=12):
     return page(f'<ul class="user-integral s5 cc mb20"><li>MB：{mb}</li><li>本月打卡：{n}</li></ul>'
                 '<tr><td>本月打卡+3</td></tr><li>本月打卡：31</li>')

@@ -5,7 +5,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -26,6 +26,10 @@ SETTINGS = [
         'key': 'cookie', 'label': '萌享 Cookie', 'type': 'password', 'required': True,
         'help': '登录 moeshare.cc 后复制个人中心 u.php 请求头中的 Cookie 值，过期后重新填写。',
     },
+    {
+        'key': 'proxy', 'label': '萌享代理（可选）', 'type': 'password', 'secret': True,
+        'help': '例如 http://192.168.1.10:7890，支持 HTTP/HTTPS 及用户名密码。留空沿用已保存值，输入 direct 强制直连，env 恢复环境代理。',
+    },
 ]
 
 
@@ -34,12 +38,32 @@ class HomePage(HTMLParser):
         super().__init__()
         self.in_script = False
         self.uid = None
+        self.space_uid = None
+        self.logout = False
+        self.login_form = False
+        self.notice = False
+        self.login_prompt = False
         self.verify = None
         self.done = None
 
     def handle_starttag(self, tag, attrs):
         if tag == 'script':
             self.in_script = True
+        elif tag == 'a':
+            link = dict(attrs)
+            href = link.get('href') or ''
+            if 'appMenu' in (link.get('class') or '').split():
+                space = re.fullmatch(r'(?:https://moeshare\.cc/|/)?u/(\d+)/?', href)
+                if space:
+                    self.space_uid = int(space[1])
+            if href.startswith('login.php?action=quit'):
+                self.logout = True
+        elif tag == 'form':
+            if 'login.php' in (dict(attrs).get('action') or ''):
+                self.login_form = True
+        elif tag == 'div':
+            if 'tip-content' in (dict(attrs).get('class') or '').split():
+                self.notice = True
         elif tag == 'button':
             button = dict(attrs)
             classes = (button.get('class') or '').split()
@@ -55,8 +79,10 @@ class HomePage(HTMLParser):
 
     def handle_data(self, data):
         if not self.in_script:
+            if re.search(r'请先登[录陆]|尚未登[录陆]|您还没有登[录陆]|您还不是会员', data):
+                self.login_prompt = True
             return
-        uid = re.search(r'''\bvar\s+winduid\s*=\s*['"]?(\d+)''', data)
+        uid = re.search(r'''(?:^|[;\n])\s*(?:(?:var|let|const)\s+|window\.)?winduid\s*=\s*['"]?(\d+)['"]?\s*(?=;|,|$)''', data)
         verify = re.search(r'''\bvar\s+verifyhash\s*=\s*['"](\w+)['"]''', data)
         if uid:
             self.uid = int(uid[1])
@@ -65,17 +91,33 @@ class HomePage(HTMLParser):
 
 
 def _check(response):
+    if (response.headers.get('cf-mitigated') == 'challenge'
+            or re.search(rb'(?i)<title>\s*Just a moment|window\._cf_chl_opt\s*=', response.content)):
+        raise ValueError(f'萌享返回访问验证页（HTTP {response.status_code}），请检查部署网络能否正常访问站点')
     if response.status_code != 200:
         raise ValueError(f'萌享返回 HTTP {response.status_code}，请检查登录状态及站点访问限制')
 
 
+def _parse_page(response, parser):
+    _check(response)
+    page = parser()
+    page.feed(response.content.decode('utf-8', errors='replace'))
+    page.close()
+    if page.uid is None and page.logout and page.space_uid:
+        page.uid = page.space_uid
+    if page.uid == 0 or (not page.uid and (page.login_form or page.login_prompt)):
+        raise ValueError('萌享返回游客或登录页，请检查 moeshare.cc 的登录状态及 Cookie 是否完整、有效')
+    if not page.uid:
+        kind = '站点提示页' if page.notice else '未知页面'
+        raise ValueError(f'萌享返回{kind}（HTTP 200，{len(response.content)} 字节，未识别用户 ID），请检查部署端访问情况')
+    if page.space_uid and page.uid != page.space_uid:
+        raise ValueError('萌享页面用户 ID 与我的空间不一致，已停止')
+    return page
+
+
 def _home(session):
     response = session.get(HOME, timeout=20, allow_redirects=False)
-    _check(response)
-    page = HomePage()
-    page.feed(response.content.decode('utf-8', errors='replace'))
-    if not page.uid:
-        raise ValueError('未识别到登录用户，请更新萌享 Cookie 或检查个人中心是否可访问')
+    page = _parse_page(response, HomePage)
     if page.done is None:
         raise ValueError('未识别到每日打卡按钮，请检查个人中心页面')
     return page
@@ -124,17 +166,14 @@ class MarketPage(HomePage):
             self.form = None
 
     def handle_data(self, data):
-        if self.in_script:
-            super().handle_data(data)
-        else:
+        super().handle_data(data)
+        if not self.in_script:
             self.text.append(re.sub(r'\s+', '', data))
 
 
 def _market(session, url, uid):
     response = session.get(url, timeout=20, allow_redirects=False)
-    _check(response)
-    page = MarketPage()
-    page.feed(response.content.decode('utf-8', errors='replace'))
+    page = _parse_page(response, MarketPage)
     if page.uid != uid:
         raise ValueError('页面登录状态或用户不一致')
     return page
@@ -315,8 +354,28 @@ def _after_punch(session, uid, detail):
     return _finish(session, uid, f'{detail}；{subsidy}')
 
 
+def _configure_proxy(session, value):
+    proxy = str(value or '').strip()
+    if proxy.lower() in ('', 'env'):
+        return
+    # requests 会用环境变量覆盖 session.proxies；显式指定时禁用环境代理。
+    session.trust_env = False
+    if proxy.lower() == 'direct':
+        return
+    try:
+        parsed = urlsplit(proxy)
+        if (parsed.scheme not in ('http', 'https') or not parsed.hostname or not parsed.port
+                or parsed.path not in ('', '/') or parsed.query or parsed.fragment
+                or re.search(r'[\s\\\x00-\x1f\x7f]', proxy)):
+            raise ValueError
+    except ValueError:
+        raise ValueError('萌享代理格式错误，请使用 http://主机:端口 或 https://主机:端口') from None
+    session.proxies.update({'http': proxy, 'https': proxy})
+
+
 def run(config):
-    cookie = (config.get('settings', {}).get('cookie') or '').strip()
+    settings = config.get('settings', {})
+    cookie = (settings.get('cookie') or '').strip()
     cookie = re.sub(r'^cookie:\s*', '', cookie, flags=re.I)
     if not cookie:
         return {'ok': False, 'detail': '未配置萌享 Cookie，请在任务设置中填写'}
@@ -325,6 +384,7 @@ def run(config):
 
     try:
         with requests.Session() as session:
+            _configure_proxy(session, settings.get('proxy'))
             session.headers['Cache-Control'] = 'no-cache'
             for item in cookie.split(';'):
                 name, sep, value = item.strip().partition('=')
@@ -348,7 +408,11 @@ def run(config):
             if after.uid == page.uid and after.done:
                 return _after_punch(session, page.uid, '萌享每日打卡成功')
             return {'ok': False, 'detail': '提交后未确认打卡成功，请检查个人中心'}
+    except requests.exceptions.ProxyError:
+        return {'ok': False, 'detail': '萌享代理连接失败，请检查代理地址、认证和容器网络'}
     except requests.RequestException as exc:
         return {'ok': False, 'detail': f'萌享请求失败：{type(exc).__name__}'}
+    except UnicodeError:
+        return {'ok': False, 'detail': '萌享请求编码错误，请检查代理凭据和 Cookie 格式'}
     except ValueError as exc:
         return {'ok': False, 'detail': str(exc)}
