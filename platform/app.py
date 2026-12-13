@@ -18,6 +18,7 @@ DATA_DIR = os.getenv("DATA_DIR", os.path.abspath(os.path.join(_HERE, "..", "data
 TZ = timezone(timedelta(hours=8))  # Asia/Shanghai
 MAX_RECORDS = 200
 DEFAULT_CONFIG = {
+    "use_proxy": False,
     "enabled": True,
     "run_at": "08:30",
     "max_retries": 3,
@@ -75,6 +76,56 @@ def normalize_settings_schema(raw):
     return schema
 
 
+PROXY_FILE = os.path.join(DATA_DIR, 'global_proxy.json')
+PROXY_LOCK = threading.Lock()
+
+
+def global_proxy():
+    try:
+        with open(PROXY_FILE, encoding='utf-8') as f:
+            return json.load(f)['address']
+    except FileNotFoundError:
+        # 首次升级沿用萌享的地址，但不让其他任务自动开启代理。
+        try:
+            with open(os.path.join(TASKS_DIR, 'moeshare', 'config.json'), encoding='utf-8') as f:
+                old = json.load(f)['settings']['proxy'].strip()
+            return old if old.lower().startswith(('http://', 'https://')) else ''
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return ''
+    except (OSError, ValueError, KeyError, TypeError):
+        return ''
+
+
+def save_proxy(address):
+    if not isinstance(address, str):
+        return False, '请输入代理地址'
+    address = address.strip()
+    if address:
+        try:
+            url = urlparse(address)
+            if (url.scheme not in ('http', 'https') or not url.hostname or not url.port
+                    or url.path not in ('', '/') or url.params or url.query or url.fragment
+                    or re.search(r'[\s\\\x00-\x1f\x7f]', address)):
+                raise ValueError
+        except ValueError:
+            return False, '请填写 http://主机:端口 或 https://主机:端口'
+    try:
+        with PROXY_LOCK:
+            atomic_write_json(PROXY_FILE, {'address': address})
+    except OSError:
+        return False, '无法写入全局代理，请检查 data 目录权限'
+    return True, '全局代理已保存'
+
+
+def runtime_config(task, cfg):
+    if not getattr(task.module, 'SUPPORTS_PROXY', False):
+        return cfg
+    address = global_proxy() if cfg.get('use_proxy') else 'direct'
+    if not address:
+        raise ValueError('未配置全局代理，请先设置地址或取消勾选')
+    return {**cfg, 'settings': {**cfg.get('settings', {}), 'proxy': address}}
+
+
 def log(message):
     print(f"[{datetime.now(TZ):%Y-%m-%d %H:%M:%S}] {message}", flush=True)
 
@@ -128,6 +179,12 @@ class Task:
                 cfg.update({k: data[k] for k in DEFAULT_CONFIG if k in data})
                 if not isinstance(cfg["settings"], dict):
                     cfg["settings"] = {}
+                if self.name == 'moeshare' and getattr(self.module, 'SUPPORTS_PROXY', False):
+                    old = str(cfg['settings'].pop('proxy', '')).strip().lower()
+                    if 'use_proxy' not in data and old.startswith(('http://', 'https://')):
+                        cfg['use_proxy'] = True
+                        if not os.path.exists(PROXY_FILE):
+                            save_proxy(global_proxy())
                 return cfg
         except (OSError, ValueError):
             pass
@@ -155,7 +212,10 @@ class Task:
 
     def take_action(self):
         with self.lock:
-            return self.actions.pop(0) if self.actions else None
+            action = self.actions.pop(0) if self.actions else None
+            if self.actions:
+                self.event.set()
+            return action
 
     # ---------- 记录 ----------
     def load_records(self):
@@ -222,7 +282,9 @@ def run_with_retries(task, cfg, manual=False):
         log(f"[{task.name}] {label}第 {attempt} 次尝试")
         task.running = True
         try:
-            result = task.module.run(cfg)
+            result = task.module.run(runtime_config(task, cfg))
+        except ValueError as exc:
+            result = {'ok': False, 'detail': str(exc)}
         except Exception as exc:  # 任务代码异常不应影响调度
             result = {"ok": False, "detail": f"任务异常: {exc}"}
         task.running = False
@@ -289,7 +351,7 @@ def task_worker(task):
             target = None
             task.next_run = "已禁用"
 
-        run_now = False
+        action = None
         while True:
             if target is not None:
                 remaining = (target - now()).total_seconds()
@@ -301,15 +363,14 @@ def task_worker(task):
             if fired:
                 task.event.clear()
                 if task.retired:
-                    continue
+                    return
                 action = task.take_action()
-                if action == "run":
-                    run_now = True
+                if action:
                     break
-                if action == "config":
-                    break  # 重新计算计划
-        if run_now:
-            run_with_retries(task, cfg, manual=True)
+        if action == "config":
+            continue  # 重新读取配置，不执行旧计划
+        if action == "run":
+            run_with_retries(task, task.get_config(), manual=True)
             continue
         if not cfg.get("enabled", True):
             continue
@@ -444,20 +505,65 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
     font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .3s;
   }
   .toast.show { opacity: .95; }
-  @media (max-width: 720px) { body { padding: 20px 10px; } }
+  body {padding:0 0 50px;background:#f3f6f7;color:#163036;--accent:#08786e;--line:#dce6e7;--muted:#5b7178;font-size:14px}
+  .wrap,.bar {max-width:1140px;margin:auto;padding:0 28px}
+  header {background:white;border-bottom:1px solid var(--line)}
+  .bar,.tools,.title,.actions,.numbers,.brand,.heading {display:flex;align-items:center;gap:12px}
+  .bar,.tools,.heading {justify-content:space-between}
+  .bar {height:72px}.brand {font-size:21px;letter-spacing:-.7px}.brand span {font-size:14px;letter-spacing:0;color:var(--muted);border-left:1px solid var(--line);padding-left:14px;font-weight:500}
+  svg {vertical-align:middle;flex-shrink:0}button,input {font:inherit}button {transition:background .15s,border-color .15s}
+  .btn {display:inline-flex;align-items:center;justify-content:center;gap:7px;border-color:#d6e1e3;color:#304a50;font-weight:550;padding:9px 14px;white-space:nowrap}
+  .btn:hover {background:#eef8f6;border-color:#96bfb9}.btn.primary {background:var(--accent);border-color:var(--accent)}.btn.primary:hover {background:#065d56}
+  .hero {position:relative;overflow:hidden;background:linear-gradient(110deg,#103b40,#14685f);border-radius:20px;margin:26px 0;color:white;padding:26px 32px}
+  .scene {position:absolute;bottom:0;right:0;height:100%;width:54%;pointer-events:none}
+  .numbers,.hero h1,.progress,.caption {position:relative}.hero h1 {font-size:16px;font-weight:550;margin:0 0 12px}
+  .numbers {gap:32px;font-variant-numeric:tabular-nums}.numbers b {font-size:27px;display:block}.numbers small,.caption {font-size:12px;color:#c3e3dd}.numbers strong {font-size:40px;line-height:1.2}.numbers em {font:500 20px system-ui;color:#b4d8d5}.numbers>div:first-child {padding-right:30px;border-right:1px solid #ffffff35}
+  .progress {height:6px;background:#ffffff30;border-radius:20px;max-width:340px;margin:18px 0 10px;overflow:hidden}.progress i {display:block;height:100%;background:#94ecc3;border-radius:inherit;transition:width .3s}
+  .tools {margin:22px 0 16px;flex-wrap:wrap}.tools h2 {font-size:19px;margin:0}.filters {background:#e5ecee;padding:4px;border-radius:10px;display:flex;gap:2px}
+  .filters button {background:transparent;border:0;padding:7px 13px;border-radius:7px;font-size:13px;cursor:pointer;color:#4a626a}.filters button[aria-pressed=true] {background:white;color:var(--accent);font-weight:650;box-shadow:0 1px 4px #14374317}
+  #search {min-width:0;width:176px;background:white;border:1px solid var(--line);border-radius:9px;padding:9px 12px;font-size:13px}
+  #tasks {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;align-items:start}
+  .task {margin:0;min-width:0;padding:21px;border-color:var(--line);box-shadow:0 3px 10px #16303604}.empty {grid-column:1/-1}
+  .title {min-width:0}.title h2 {font-size:17px;line-height:1.4;margin:0;overflow-wrap:anywhere}.title small {color:var(--muted);font-size:12px}.avatar {display:grid;place-items:center;width:43px;height:43px;flex:none;background:#e0f4ee;color:#057a6e;border-radius:13px;font-size:19px;font-weight:700}
+  .badge {padding:4px 10px;white-space:nowrap}.badge.wait {color:#855416;background:#fff4dc}.badge.ok {color:#06705a;background:#def7ed}
+  .plan {display:flex;flex-wrap:wrap;gap:8px 18px;margin:17px 0 12px;color:var(--muted);font-size:13px}.plan span {display:inline-flex;align-items:center;gap:5px}.plan .via {color:#08786e}
+  details {border:1px solid #e8eeef;background:#f8fafb;border-radius:11px;margin-bottom:16px}summary {padding:12px;cursor:pointer;list-style:none}summary::-webkit-details-marker {display:none}summary small {display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}summary p {margin:7px 0 0;font-size:13px;line-height:1.55;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}details[open] p {display:block}.bad {color:#b33528}details[open] .arrow {transform:rotate(180deg)}.history {max-height:235px;overflow:auto}td {font-size:12px;vertical-align:top}td:first-child {width:68px;color:var(--muted)}
+  .actions {gap:8px;justify-content:flex-end}.actions label,.check {display:flex;align-items:center;gap:6px;color:#425c62;font-size:13px;cursor:pointer}.actions label {margin-right:auto}input[type=checkbox] {accent-color:var(--accent);width:16px;height:16px;margin:0;cursor:pointer}
+  .hint {color:var(--muted);line-height:1.6}.toast {z-index:30;text-align:center}.modal {max-width:515px;box-shadow:0 18px 70px #10293240}.modal h3 {font-size:19px}.overlay {backdrop-filter:blur(3px)}.field input {padding:10px}.modal-foot {position:sticky;bottom:-24px;background:white;padding:14px 0;margin-bottom:-10px;border-top:1px solid var(--line)}
+  #mDiagnostic {padding:12px;background:#eef7f6;border-radius:10px;font-size:13px}#mDiagnostic .hint {display:block}#mResult {overflow-wrap:anywhere}.proxy-on {color:var(--accent)}:focus-visible {outline:3px solid #37b9a8;outline-offset:2px}
+  @media(max-width:900px){#tasks{grid-template-columns:1fr}.scene{width:45%}.wrap,.bar{padding:0 17px}.hero{padding:22px}.tools{gap:10px}}
+  @media(max-width:640px){.brand span,.scene,.desktop{display:none}.hero{margin:16px 0;padding:20px}.bar{height:62px}.numbers{justify-content:space-between;gap:8px}.numbers>div:first-child{padding-right:16px}.numbers strong{font-size:33px}.progress{max-width:none}.tools .heading{width:100%;flex-wrap:wrap}.filters{width:100%}.filters button{flex:1;padding:7px 3px}#search{width:48%}.task{padding:15px}.actions .btn{padding:9px 10px}.plan{gap:8px}.wrap,.bar{padding:0 12px}.modal{padding:17px}.modal-foot{bottom:-17px}.actions{flex-wrap:wrap}.tools{margin-top:18px}.bar .btn{padding:8px 10px}}
 </style>
 </head>
 <body>
+<header><div class="bar"><strong class="brand"><svg width="34" height="34" viewBox="0 0 34 34"><rect width="34" height="34" rx="10" fill="#08786e"/><path d="M8 17l6 6L26 11" stroke="#aafaDA" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>AutoQD<span>签到管理</span></strong>
+<div class="actions"><button class="btn" onclick="refresh()" title="刷新任务" aria-label="刷新任务"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11a9 9 0 1 0-2 7M21 4v7h-7"/></svg><span class="desktop">刷新</span></button><button class="btn" onclick="openProxy()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></svg>全局代理</button></div></div></header>
 <div class="wrap">
-  <h1>AutoQD 签到管理平台</h1>
-  <p class="sub">统一管理签到任务 · 当前时间 <span id="now">__NOW__</span> · 页面每 10 秒自动刷新 · tasks/ 新增任务目录自动接管</p>
+  <section class="hero">
+    <svg class="scene" viewBox="0 0 550 200" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
+      <circle cx="418" cy="77" r="40" fill="#ffe6a6"/><circle cx="418" cy="77" r="54" fill="none" stroke="#fff6c4" opacity=".24"/>
+      <path fill="#60ae98" d="M45 210L258 90Q284 75 313 92L396 135L531 51L560 56V210Z"/>
+      <path fill="#3d9485" d="M8 210Q180 71 271 135T557 72V210Z"/><path fill="#23756c" d="M0 210Q112 79 282 164T560 99V210Z"/>
+      <path fill="#105455" d="M95 210Q300 184 390 146T560 139V210Z"/>
+      <path d="M303 52q8-2 13 5q4-10 15-11M336 68q5-1 8 3q2-6 9-7" fill="none" stroke="#d2f6de" stroke-width="2.5" stroke-linecap="round"/>
+    </svg>
+    <h1>今日签到进度</h1><div id="stats" class="numbers" aria-live="polite"></div>
+    <div class="progress"><i id="progress"></i></div><div class="caption" id="now">__NOW__</div>
+  </section>
+  <div class="tools"><div class="heading"><h2>签到任务</h2><input type="search" id="search" aria-label="搜索任务" placeholder="搜索任务名称" oninput="render()"></div><div class="filters" id="filters"></div></div>
   <div id="tasks">加载中...</div>
 </div>
+<div class="overlay" id="proxyOverlay"><form class="modal" onsubmit="saveProxy(event)">
+  <h3>全局代理</h3><div class="field"><label for="proxyAddress">HTTP / HTTPS 代理地址</label><input type="text" id="proxyAddress" autocomplete="off" placeholder="http://192.168.1.10:7890"></div>
+  <p class="hint">在任务卡片中勾选「使用代理」后生效，未勾选的任务直连。飞牛 Docker 请填写容器可访问的局域网地址。</p><p class="hint">地址及内含的凭据将明文展示。清空地址后，已勾选的任务会暂停请求，不会自动直连。</p>
+  <div class="modal-foot"><button class="btn" type="button" onclick="closeProxy()">取消</button><button class="btn primary">保存地址</button></div>
+</form></div>
 
 <div class="overlay" id="overlay">
   <div class="modal">
     <h3>编辑任务: <span id="mTitle"></span></h3>
     <div class="check"><input type="checkbox" id="mEnabled"><label for="mEnabled">启用自动签到</label></div>
+    <label id="proxyCheck" class="check"><input type="checkbox" id="mProxy" onchange="resetTest()">使用全局代理</label>
     <div class="row2">
       <div class="field"><label>每日签到时刻</label><input type="time" id="mRunAt"></div>
       <div class="field"><label>失败重试次数</label><input type="number" id="mRetries" min="0" max="20"></div>
@@ -468,6 +574,11 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <button type="button" class="btn mini" onclick="addCustomField()">+ 新增字段</button>
     </div>
     <div id="mSettings"></div>
+    <div id="mDiagnostic" hidden>
+      <button type="button" class="btn" id="mTest" onclick="testConnection()">测试连接</button>
+      <span class="hint">使用当前输入，不保存、不签到；Cookie 留空沿用已保存值。</span>
+      <div id="mResult" role="status" style="white-space:pre-line;line-height:1.6;margin-top:8px"></div>
+    </div>
     <p class="hint">账号 / 密码等登录信息保存在 tasks/&lt;任务名&gt;/config.json；密码类字段不回显，留空表示沿用已保存的值</p>
     <div class="modal-foot">
       <button class="btn" onclick="closeModal()">取消</button>
@@ -481,52 +592,101 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 let state = null;
 let editName = null;
 let removedSettings = [];
+let testVersion = 0;
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
+let filter = '全部', revision = 0;
+const expanded = new Set();
+const labels = {moeshare:'萌享 MoeShare',hikarinagi:'Hikarinagi',breezeblue:'BreezeBlue',sd_exacg:'EXACG 绘图'};
+const byId = id => document.getElementById(id);
 async function refresh() {
+  const version = ++revision;
   try {
-    state = await (await fetch('/api/state')).json();
-    document.getElementById('now').textContent = state.now;
+    const data = await (await fetch('/api/state')).json();
+    if (version !== revision) return;
+    state = data;
+    byId('now').textContent = '更新于 ' + state.now + ' · 每 10 秒刷新';
     render();
-  } catch (e) { /* 忽略瞬时错误 */ }
+  } catch (e) { byId('now').textContent = '刷新失败，正在等待重新连接'; }
 }
 
+function statusOf(t) {
+  if (t.running) return '运行中';
+  if (!t.enabled) return '已停用';
+  if (t.success_today) return '已完成';
+  return t.records[0]?.ok === false ? '异常' : '待执行';
+}
+function openProxy() {
+  byId('proxyAddress').value = state?.proxy || '';
+  byId('proxyOverlay').classList.add('show');
+  byId('proxyAddress').focus();
+}
+function closeProxy() { byId('proxyOverlay').classList.remove('show'); }
+async function postJson(path, body) {
+  const res = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message || '保存失败');
+  return data;
+}
+async function saveProxy(e) {
+  e.preventDefault();
+  try {
+    await postJson('/api/proxy', {address:byId('proxyAddress').value});
+    closeProxy(); toast('全局代理已保存'); await refresh();
+  } catch (err) {toast(err.message);}
+}
+async function toggleProxy(t, el) {
+  if (el.checked && !state.proxy) { el.checked=false; openProxy(); toast('请先保存全局代理地址，再勾选任务'); return; }
+  el.disabled = true;
+  try {
+    await postJson('/api/config/'+encodeURIComponent(t.name), {use_proxy:el.checked});
+    toast(el.checked ? '已启用全局代理' : '已切换为直连');
+  } catch (err) { toast(err.message); }
+  await refresh();
+}
 function render() {
+  if (!state) return;
   const box = document.getElementById('tasks');
+  const active = state.tasks.filter(t => t.enabled);
+  const done = active.filter(t=>t.success_today).length;
+  const failures = active.filter(t=>statusOf(t)==='异常').length;
+  byId('stats').innerHTML = `<div><strong>${done}</strong><em> / ${active.length}</em><br><small>已完成 / 已启用</small></div><div><b>${active.length-done-failures}</b><small>待完成</small></div><div><b>${failures}</b><small>异常</small></div><div><b>${state.tasks.length-active.length}</b><small>已停用</small></div>`;
+  byId('progress').style.width = (active.length ? 100*done/active.length : 0)+'%';
+  const tabs = ['全部','待完成','已完成','异常','已停用'];
+  byId('filters').innerHTML = tabs.map(s=>`<button aria-pressed="${filter===s}" onclick="filter='${s}';render()">${s}</button>`).join('');
   if (!state.tasks.length) { box.innerHTML = '<div class="task empty">tasks 目录下没有任务, 放入 &lt;任务名&gt;/task.py 后会自动发现</div>'; return; }
-  box.innerHTML = state.tasks.map(t => {
+  const q = byId('search').value.trim().toLowerCase();
+  const visible = state.tasks.filter(t=>((labels[t.name]||'')+' '+t.name).toLowerCase().includes(q) &&
+    (filter==='全部' || (filter==='待完成' ? t.enabled && !t.success_today && statusOf(t)!=='异常' : filter===statusOf(t))));
+  const colors = {moeshare:['#ffebed','#b54860'],hikarinagi:['#f0ebff','#7453b9'],breezeblue:['#e4f2ff','#216fa8']};
+  box.innerHTML = visible.map((t,i) => {
     const last = t.records[0];
-    const lastBadge = last
-      ? `<span class="badge ${last.ok ? 'ok' : 'fail'}">${last.ok ? '最近成功' : '最近失败'}</span> ${esc(last.time)}`
-      : '<span class="badge muted">暂无记录</span>';
-    const rows = t.records.slice(0, 10).map(r =>
-      `<tr><td style="white-space:nowrap">${esc(r.time)}</td>` +
+    const status = statusOf(t), color=colors[t.name] || ['#e0f4ee','#057a6e'];
+    const title = labels[t.name] || t.name;
+    const rows = t.records.map(r =>
+      `<tr><td>${esc(r.time.slice(5))}</td>` +
       `<td><span class="badge ${r.ok ? 'ok' : 'fail'}">${r.ok ? '成功' : '失败'}</span></td>` +
       `<td class="detail">${esc(r.detail)}</td></tr>`).join('');
-    return `<div class="task">
-      <div class="task-head">
-        <h2>${esc(t.name)}</h2>
-        ${t.enabled ? '<span class="badge ok">启用中</span>' : '<span class="badge muted">已禁用</span>'}
-        ${t.running ? '<span class="badge fail">运行中</span>' : ''}
-        ${t.success_today ? '<span class="badge ok">今日已完成</span>' : ''}
-      </div>
-      <div class="meta">
-        下次运行: ${esc(t.next_run)}<br>
-        每天 ${esc(t.run_at)} 执行, 失败重试 ${t.max_retries} 次 / 间隔 ${t.retry_interval} 秒<br>
-        最近: ${lastBadge}
-      </div>
-      <div style="margin-bottom:14px; display:flex; gap:10px;">
-        <button class="btn primary" onclick="runNow('${esc(t.name)}')" ${t.running ? 'disabled' : ''}>立即运行</button>
-        <button class="btn" onclick="openModal('${esc(t.name)}')">编辑设置</button>
-      </div>
-      <table>
-        <thead><tr><th>时间</th><th>结果</th><th>说明</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="3" class="empty">暂无签到记录</td></tr>'}</tbody>
-      </table>
-    </div>`;
-  }).join('');
+    return `<article class="task">
+      <div class="heading"><div class="title"><div class="avatar" style="background:${color[0]};color:${color[1]}">${esc(title[0].toUpperCase())}</div><div><h2>${esc(title)}</h2><small>${esc(t.name)}</small></div></div>
+      <span class="badge ${status==='已完成'?'ok':status==='异常'?'fail':status==='已停用'?'muted':'wait'}">${status}</span></div>
+      <div class="plan"><span><svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>每天 ${esc(t.run_at)}</span><span>下次：${esc(t.next_run)}</span></div>
+      <details ${expanded.has(t.name)?'open':''}><summary><small><span>${last?esc(last.time)+' · '+(last.ok?'成功':'失败'):'尚无运行记录'}</span><span>历史记录 <span class="arrow">⌄</span></span></small><p class="${last&&!last.ok?'bad':''}">${esc(last?.detail || '可在编辑设置中配置签到凭据')}</p></summary>
+      <div class="history"><table><tbody>${rows || '<tr><td class="empty">暂无记录</td></tr>'}</tbody></table></div></details>
+      <div class="actions">${t.supports_proxy?`<label><input type="checkbox" ${t.use_proxy?'checked':''}>${t.use_proxy&&!state.proxy?'代理未配置':'使用代理'}</label>`:''}
+      <button class="btn edit">编辑设置</button><button class="btn primary run" ${t.running?'disabled':''}>${t.running?'运行中':'立即运行'}</button></div>
+    </article>`;
+  }).join('') || '<div class="task empty">没有匹配的任务，请尝试其他筛选条件</div>';
+  box.querySelectorAll('article').forEach((card,i)=>{
+    const t=visible[i];
+    card.querySelector('.edit').onclick=()=>openModal(t.name);
+    card.querySelector('.run').onclick=()=>runNow(t.name);
+    const cb=card.querySelector('input');
+    if (cb) cb.onchange=()=>toggleProxy(t,cb);
+    card.querySelector('details').ontoggle=e=>{if (card.isConnected) e.target.open?expanded.add(t.name):expanded.delete(t.name);};
+  });
 }
 
 function toast(msg) {
@@ -547,9 +707,13 @@ function openModal(name) {
   const t = state.tasks.find(x => x.name === name);
   if (!t) return;
   editName = name;
+  resetTest();
+  document.getElementById('mDiagnostic').hidden = !t.can_diagnose;
   removedSettings = [];
   document.getElementById('mTitle').textContent = name;
   document.getElementById('mEnabled').checked = t.enabled;
+  byId('proxyCheck').style.display=t.supports_proxy?'flex':'none';
+  byId('mProxy').checked=t.use_proxy;
   document.getElementById('mRunAt').value = t.run_at;
   document.getElementById('mRetries').value = t.max_retries;
   document.getElementById('mInterval').value = t.retry_interval;
@@ -604,7 +768,37 @@ function removeCustomField(btn) {
   row.remove();
 }
 
-function closeModal() { document.getElementById('overlay').classList.remove('show'); }
+function resetTest() {
+  testVersion++;
+  document.getElementById('mTest').disabled = false;
+  document.getElementById('mResult').textContent = '';
+}
+document.getElementById('mSettings').addEventListener('input', resetTest);
+
+async function testConnection() {
+  const version = ++testVersion;
+  const btn = document.getElementById('mTest');
+  const result = document.getElementById('mResult');
+  const settings = {};
+  document.querySelectorAll('#mSettings [data-setting]').forEach(el => {
+    if (el.dataset.secret !== '1' || el.value) settings[el.dataset.setting] = el.value;
+  });
+  btn.disabled = true;
+  result.textContent = '正在从 AutoQD 容器测试连接…';
+  try {
+    const response = await fetch('/api/diagnose/' + encodeURIComponent(editName), {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({settings,use_proxy:byId('mProxy').checked})
+    });
+    const data = await response.json();
+    if (version === testVersion) result.textContent = data.detail || data.message || '诊断失败';
+  } catch {
+    if (version === testVersion) result.textContent = '无法连接 AutoQD 诊断接口，请检查平台版本及网络。';
+  } finally {
+    if (version === testVersion) btn.disabled = false;
+  }
+}
+
+function closeModal() { resetTest(); document.getElementById('overlay').classList.remove('show'); }
 
 async function saveConfig() {
   const task = state.tasks.find(x => x.name === editName);
@@ -623,6 +817,7 @@ async function saveConfig() {
   });
   const body = {
     enabled: document.getElementById('mEnabled').checked,
+    use_proxy: byId('mProxy').checked,
     run_at: document.getElementById('mRunAt').value,
     max_retries: parseInt(document.getElementById('mRetries').value, 10),
     retry_interval: parseInt(document.getElementById('mInterval').value, 10),
@@ -642,6 +837,8 @@ async function saveConfig() {
 document.getElementById('overlay').addEventListener('click', e => {
   if (e.target === e.currentTarget) closeModal();
 });
+byId('proxyOverlay').onclick=e=>{if(e.target===e.currentTarget) closeProxy();};
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeModal();closeProxy();}});
 refresh();
 setInterval(refresh, 10000);
 </script>
@@ -655,6 +852,7 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -677,6 +875,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         run_match = re.fullmatch(r"/api/run/([^/]+)", path)
         cfg_match = re.fullmatch(r"/api/config/([^/]+)", path)
+        diag_match = re.fullmatch(r"/api/diagnose/([^/]+)", path)
         if run_match:
             task = TASKS.get(run_match.group(1))
             if not task:
@@ -684,16 +883,50 @@ class Handler(BaseHTTPRequestHandler):
                 return
             task.push_action("run")
             self._send_json(200, {"ok": True, "message": "已触发, 请稍后刷新查看结果"})
-        elif cfg_match:
-            task = TASKS.get(cfg_match.group(1))
+        elif path == '/api/proxy':
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if self.headers.get_content_type() != 'application/json' or not 0 < length <= 4096:
+                    raise ValueError
+                ok, message = save_proxy(json.loads(self.rfile.read(length))['address'])
+            except (ValueError, KeyError, TypeError):
+                ok, message = False, '代理设置格式错误'
+            self._send_json(200 if ok else 400, {'ok': ok, 'message': message})
+        elif cfg_match or diag_match:
+            task = TASKS.get((cfg_match or diag_match).group(1))
             if not task:
                 self._send_json(404, {"ok": False, "message": "任务不存在"})
                 return
             try:
                 length = int(self.headers.get("Content-Length", 0))
+                if diag_match and (self.headers.get_content_type() != 'application/json' or not 0 < length <= 65536):
+                    raise ValueError
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError
             except ValueError:
                 self._send_json(400, {"ok": False, "message": "请求体格式错误"})
+                return
+            if diag_match:
+                diagnose = getattr(task.module, 'diagnose', None)
+                values = body.get('settings', {})
+                if not callable(diagnose) or not isinstance(values, dict) or not all(isinstance(v, str) for v in values.values()):
+                    self._send_json(400, {'ok': False, 'message': '任务不支持诊断或参数有误'})
+                    return
+                cfg = task.get_config()
+                for field in task.get_settings_schema():
+                    key = field['key']
+                    if key in values and (values[key] or not field['secret']):
+                        cfg['settings'][key] = values[key]
+                try:
+                    if isinstance(body.get('use_proxy'), bool):
+                        cfg['use_proxy'] = body['use_proxy']
+                    result = diagnose(runtime_config(task, cfg))
+                except ValueError as exc:
+                    result = {'ok': False, 'detail': str(exc)}
+                except Exception:
+                    result = {'ok': False, 'detail': '任务诊断异常，请检查配置'}
+                self._send_json(200, result)
                 return
             ok, message = update_config(task, body)
             self._send_json(200 if ok else 400, {"ok": ok, "message": message})
@@ -705,7 +938,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def build_state():
-    data = {"now": f"{now():%Y-%m-%d %H:%M:%S}", "tasks": []}
+    data = {"now": f"{now():%Y-%m-%d %H:%M:%S}", "tasks": [], 'proxy': global_proxy()}
     with TASKS_LOCK:  # 后台扫描会新增任务, 取快照避免遍历时字典被改动
         snapshot = sorted(TASKS.values(), key=lambda t: t.name)
     for task in snapshot:
@@ -726,6 +959,9 @@ def build_state():
             "settings": settings,
             "secret_set": secret_set,
             "settings_schema": schema,
+            "can_diagnose": callable(getattr(task.module, 'diagnose', None)),
+            'supports_proxy': bool(getattr(task.module, 'SUPPORTS_PROXY', False)),
+            'use_proxy': bool(cfg.get('use_proxy')),
             "next_run": task.next_run,
             "running": task.running,
             "success_today": task.success_today(),
@@ -736,6 +972,12 @@ def build_state():
 
 def update_config(task, body):
     cfg = task.get_config()
+    if getattr(task.module, 'SUPPORTS_PROXY', False) and 'use_proxy' in body:
+        if not isinstance(body['use_proxy'], bool):
+            return False, '代理开关格式错误'
+        if body['use_proxy'] and not global_proxy():
+            return False, '请先在全局代理中保存地址'
+        cfg['use_proxy'] = body['use_proxy']
     if "enabled" in body:
         cfg["enabled"] = bool(body["enabled"])
     if "run_at" in body:
@@ -771,7 +1013,7 @@ def update_config(task, body):
         merged = dict(cfg.get("settings", {}))
         for key, value in body["settings"].items():
             key = str(key).strip()
-            if not key:
+            if not key or (key == 'proxy' and getattr(task.module, 'SUPPORTS_PROXY', False)):
                 continue
             value = "" if value is None else str(value)
             is_secret = key in secret_keys or bool(SECRET_KEY_RE.search(key))

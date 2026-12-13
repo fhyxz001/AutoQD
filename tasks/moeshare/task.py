@@ -21,14 +21,11 @@ BOX = SHOP + '&job=mytool'
 MB_REWARD = {29: 15, 30: 25, 31: 30, 32: 40, 36: 60, 33: 70}
 AWARDS = [(31, 33, '全满勤奖'), (30, 36, '满勤奖'), (27, 32, '满勤安慰奖'),
           (24, 31, '大半勤奖'), (20, 30, '中半勤奖'), (15, 29, '小半勤奖')]
+SUPPORTS_PROXY = True
 SETTINGS = [
     {
         'key': 'cookie', 'label': '萌享 Cookie', 'type': 'password', 'required': True,
         'help': '登录 moeshare.cc 后复制个人中心 u.php 请求头中的 Cookie 值，过期后重新填写。',
-    },
-    {
-        'key': 'proxy', 'label': '萌享代理（可选）', 'type': 'password', 'secret': True,
-        'help': '例如 http://192.168.1.10:7890，支持 HTTP/HTTPS 及用户名密码。留空沿用已保存值，输入 direct 强制直连，env 恢复环境代理。',
     },
 ]
 
@@ -373,23 +370,66 @@ def _configure_proxy(session, value):
     session.proxies.update({'http': proxy, 'https': proxy})
 
 
-def run(config):
-    settings = config.get('settings', {})
+def _setup(session, settings, optional=False):
+    _configure_proxy(session, settings.get('proxy'))
+    session.headers['Cache-Control'] = 'no-cache'
     cookie = (settings.get('cookie') or '').strip()
     cookie = re.sub(r'^cookie:\s*', '', cookie, flags=re.I)
     if not cookie:
-        return {'ok': False, 'detail': '未配置萌享 Cookie，请在任务设置中填写'}
-    if not cookie.isascii() or '\r' in cookie or '\n' in cookie or '=' not in cookie:
-        return {'ok': False, 'detail': '请填写有效的萌享 Cookie（单行 name=value; ...）'}
+        if optional:
+            return
+        raise ValueError('未配置萌享 Cookie，请在任务设置中填写')
+    for item in cookie.rstrip('; ').split(';'):
+        name, sep, value = item.strip().partition('=')
+        if not sep or not name or not item.isascii() or '\r' in item or '\n' in item:
+            raise ValueError('请填写有效的萌享 Cookie（单行 name=value; ...）')
+        session.cookies.set(name, value, domain='moeshare.cc', secure=True)
+
+
+def diagnose(config):
+    """只请求个人中心，不执行签到或任何积分操作。"""
+    lines = []
+    with requests.Session() as session:
+        try:
+            _setup(session, config.get('settings', {}), optional=True)
+        except ValueError as exc:
+            return {'ok': False, 'detail': str(exc)}
+        if session.trust_env:
+            proxies = requests.utils.get_environ_proxies(HOME)
+            mode = '环境代理' if requests.utils.select_proxy(HOME, proxies) else '环境设置（直连）'
+        else:
+            mode = '自定义代理' if session.proxies else '强制直连'
+        lines.append(f'连接方式：{mode}')
+        has_user = any(c.name.lower().endswith('winduser') and c.value for c in session.cookies)
+        lines.append(f'Cookie：{len(session.cookies)} 项，' + ('检测到' if has_user else '未检测到') + ' winduser（仅供参考）')
+        try:
+            response = session.get(HOME, timeout=20, allow_redirects=False)
+        except requests.exceptions.ProxyError:
+            lines.append('代理连接失败，请检查飞牛容器到代理的网络、端口和认证')
+        except requests.RequestException as exc:
+            lines.append(f'请求失败：{type(exc).__name__}')
+        except ValueError:
+            lines.append('连接参数或代理凭据编码有误')
+        else:
+            lines.append(f'个人中心：HTTP {response.status_code}')
+            try:
+                page = _parse_page(response, HomePage)
+            except ValueError as exc:
+                lines.append(str(exc))
+            else:
+                status = {True: '今日已打卡', False: '今日未打卡', None: '未识别打卡按钮'}[page.done]
+                lines.append(f'已登录，{status}')
+                if page.done is False and not page.verify:
+                    lines.append('缺少打卡校验参数')
+                return {'ok': page.done is True or (page.done is False and bool(page.verify)), 'detail': '\n'.join(lines)}
+    return {'ok': False, 'detail': '\n'.join(lines)}
+
+
+def run(config):
 
     try:
         with requests.Session() as session:
-            _configure_proxy(session, settings.get('proxy'))
-            session.headers['Cache-Control'] = 'no-cache'
-            for item in cookie.split(';'):
-                name, sep, value = item.strip().partition('=')
-                if sep and name:
-                    session.cookies.set(name, value, domain='moeshare.cc', secure=True)
+            _setup(session, config.get('settings', {}))
 
             page = _home(session)
             if page.done:

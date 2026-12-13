@@ -35,6 +35,9 @@ def last_success_time():
     return None
 
 
+SUPPORTS_PROXY = True
+
+
 def run(config):
     """执行一次每日领取尝试, 返回 {"ok": bool, "detail": str}
     未满足 24 小时间隔时返回 {"skip": True, "retry_after": 秒数}, 由平台推迟执行"""
@@ -69,9 +72,14 @@ def run(config):
     }
 
     try:
-        response = requests.post(API_URL, headers=headers, timeout=30)
+        with requests.Session() as session:
+            session.trust_env = False
+            proxy = settings.get('proxy')
+            if proxy and proxy != 'direct':
+                session.proxies.update(http=proxy, https=proxy)
+            response = session.post(API_URL, headers=headers, timeout=30)
     except requests.RequestException as exc:
-        return {"ok": False, "detail": f"请求异常: {exc}"}
+        return {"ok": False, "detail": f"请求异常: {type(exc).__name__}"}
 
     try:
         payload = response.json()

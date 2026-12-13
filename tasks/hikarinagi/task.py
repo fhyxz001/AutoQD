@@ -191,6 +191,9 @@ def _expect_ok(status, payload, what):
     return payload.get("data") or {}
 
 
+SUPPORTS_PROXY = True
+
+
 def run(config):
     """执行一次登录+签到尝试, 返回 {"ok": bool, "detail": str}"""
     settings = config.get("settings", {}) or {}
@@ -203,6 +206,10 @@ def run(config):
         }
 
     session = requests.Session()
+    session.trust_env = False
+    proxy = settings.get('proxy')
+    if proxy and proxy != 'direct':
+        session.proxies.update(http=proxy, https=proxy)
     session.headers.update(
         {
             "User-Agent": (settings.get("user_agent") or "").strip() or DEFAULT_UA,
@@ -252,6 +259,6 @@ def run(config):
     except LoginError as exc:
         return {"ok": False, "detail": str(exc)[:400]}
     except requests.RequestException as exc:
-        return {"ok": False, "detail": f"请求异常: {exc}"[:400]}
+        return {"ok": False, "detail": f"请求异常: {type(exc).__name__}"}
     except Exception as exc:  # 任务异常不应打断平台调度
         return {"ok": False, "detail": f"任务异常: {exc}"[:400]}
