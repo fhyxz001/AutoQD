@@ -1,7 +1,11 @@
 """萌享 MoeShare：复用浏览器 Cookie，在个人中心确认每日打卡状态。"""
 
+import base64
 import os
 import re
+import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -11,6 +15,7 @@ import requests
 
 
 HOME = 'https://moeshare.cc/u.php'
+LOGIN = 'https://moeshare.cc/login.php'
 PUNCH = 'https://moeshare.cc/jobcenter.php'
 JOB_LIST = PUNCH + '?action=list'
 JOB_APPLIED = PUNCH + '?action=applied'
@@ -24,8 +29,8 @@ AWARDS = [(31, 33, '全满勤奖'), (30, 36, '满勤奖'), (27, 32, '满勤安�
 SUPPORTS_PROXY = True
 SETTINGS = [
     {
-        'key': 'cookie', 'label': '萌享 Cookie', 'type': 'password', 'required': True,
-        'help': '登录 moeshare.cc 后复制个人中心 u.php 请求头中的 Cookie 值，过期后重新填写。',
+        'key': 'cookie', 'label': '手动填写 Cookie（可选）', 'type': 'password',
+        'help': '账号登录成功后无需填写。留空沿用已保存会话。',
     },
 ]
 
@@ -384,6 +389,108 @@ def _setup(session, settings, optional=False):
         if not sep or not name or not item.isascii() or '\r' in item or '\n' in item:
             raise ValueError('请填写有效的萌享 Cookie（单行 name=value; ...）')
         session.cookies.set(name, value, domain='moeshare.cc', secure=True)
+
+
+class LoginForm(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.active = False
+        self.fields = {}
+        self.image = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == 'form':
+            self.active = (a.get('name') == 'login' and a.get('method', '').lower() == 'post'
+                           and urljoin(LOGIN, a.get('action', '')) == LOGIN)
+        elif self.active and tag == 'input':
+            self.fields[a.get('name')] = a.get('value', '')
+        elif self.active and tag == 'img':
+            url = urljoin(LOGIN, a.get('src', ''))
+            if url.startswith('https://moeshare.cc/ckquestion.php?'):
+                self.image = url
+
+    def handle_endtag(self, tag):
+        if tag == 'form':
+            self.active = False
+
+
+_challenges = {}
+_login_lock = threading.Lock()
+
+
+def _expire(token):
+    with _login_lock:
+        entry = _challenges.pop(token, None)
+    if entry:
+        entry[1].close()
+
+
+def begin_login(proxy):
+    session = requests.Session()
+    try:
+        _configure_proxy(session, proxy)
+        response = session.get(LOGIN, timeout=15, allow_redirects=False)
+        _check(response)
+        form = LoginForm()
+        form.feed(response.content.decode('utf-8', errors='replace'))
+        if not form.image or not form.fields.get('qkey') or form.fields.get('step') != '2':
+            raise ValueError('未识别到萌享登录表单或验证问答，请检查站点页面')
+        image = session.get(form.image, headers={'Referer': LOGIN}, timeout=15, allow_redirects=False)
+        _check(image)
+        mime = image.headers.get('Content-Type', '').split(';')[0].strip().lower()
+        if mime not in ('image/png', 'image/jpeg', 'image/gif', 'image/webp') or not 0 < len(image.content) <= 524288:
+            raise ValueError('萌享未返回有效的验证图片')
+        token = secrets.token_urlsafe(32)
+        with _login_lock:
+            if len(_challenges) >= 8:
+                raise ValueError('等待验证的请求太多，请稍后再试')
+            _challenges[token] = (time.monotonic()+180, session, proxy, form.fields['qkey'])
+        timer = threading.Timer(180, _expire, args=(token,))
+        timer.daemon = True
+        timer.start()
+        return {'token': token, 'image': f'data:{mime};base64,' + base64.b64encode(image.content).decode('ascii')}
+    except Exception:
+        session.close()
+        raise
+
+
+def finish_login(proxy, body):
+    with _login_lock:
+        entry = _challenges.pop(body.get('token', ''), None)
+    if not entry:
+        raise ValueError('验证已失效，请重新获取图片')
+    expires, session, original_proxy, qkey = entry
+    with session:
+        if expires <= time.monotonic() or original_proxy != proxy:
+            raise ValueError('验证已过期或代理已变化，请重新获取图片')
+        fields = {key: body.get(key, '') for key in ('pwuser', 'pwpwd', 'lgt', 'question', 'customquest', 'answer', 'qanswer')}
+        if (not all(isinstance(v, str) and len(v) <= 256 for v in fields.values())
+                or not fields['pwuser'].strip() or not fields['pwpwd'] or not fields['qanswer'].strip()
+                or fields['lgt'] not in ('0', '2') or fields['question'] not in {str(n) for n in range(-1, 9)}
+                or (fields['question'] != '0' and not fields['answer'])
+                or (fields['question'] == '-1' and not fields['customquest'])):
+            raise ValueError('请填写账号、密码、验证问答和已设置的安全问题')
+        fields.update(step='2', forward='', jumpurl='https://moeshare.cc/index.php',
+                      qkey=qkey, hideid='0', cktime='31536000', submit='')
+        response = session.post(LOGIN, data=fields, headers={'Referer': LOGIN}, timeout=20, allow_redirects=False)
+        if response.status_code not in (302, 303):
+            _check(response)
+        home = session.get(HOME, timeout=15, allow_redirects=False)
+        _check(home)
+        try:
+            user = _parse_page(home, HomePage)
+        except ValueError:
+            raise ValueError('登录未确认，请检查账号、密码、安全问题与验证问答，再重新获取图片') from None
+        cookie = requests.cookies.get_cookie_header(session.cookies, requests.Request('GET', HOME).prepare())
+        if not cookie:
+            raise ValueError('未获得可保存的登录会话')
+        # 用即将保存的 Cookie 新建会话复核，避免仅当前内存会话可用。
+        with requests.Session() as check:
+            _setup(check, {'proxy': proxy, 'cookie': cookie})
+            if _home(check).uid != user.uid:
+                raise ValueError('保存前复核登录身份不一致')
+        return cookie
 
 
 def diagnose(config):

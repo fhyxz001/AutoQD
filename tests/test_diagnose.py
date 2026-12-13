@@ -30,6 +30,52 @@ class Diagnostics(unittest.TestCase):
         self.assertTrue(state['use_proxy'])
         self.assertEqual(self.app['global_proxy'](), 'http://nas:7890')
 
+    def login_request(self, step, body):
+        handler = self.app['Handler'].__new__(self.app['Handler'])
+        handler.path = '/api/login/moeshare/' + step
+        data = json.dumps(dict(body, use_proxy=False)).encode()
+        handler.rfile = io.BytesIO(data)
+        handler.headers = self.app['Handler'].MessageClass()
+        handler.headers['Content-Type'] = 'application/json'
+        handler.headers['Content-Length'] = str(len(data))
+        handler._send_json = Mock()
+        handler.do_POST()
+        return handler._send_json.call_args.args
+
+    def test_manual_login(self):
+        def response(content):
+            return Mock(status_code=200, content=content, headers={'Content-Type':'image/png'})
+        form = response(b'''<form action="login.php?" method="post" name="login">
+            <input name="step" value="2"><input name="qkey" value="-1">
+            <img src="ckquestion.php?q=-1&t=1"></form>''')
+        home = response(b'''<script>var winduid='42';</script><button id="punch">go</button>''')
+        def submit(session, url, **kw):
+            self.assertEqual(kw['data']['qkey'], '-1')
+            session.cookies.set('winduser','newsession',domain='moeshare.cc',secure=True)
+            return response(b'')
+        with patch.object(task.requests.Session,'get',side_effect=[form,response(b'png'),home,home]), \
+             patch.object(task.requests.Session,'post',autospec=True,side_effect=submit) as post:
+            status, result = self.login_request('begin', {})
+            self.assertEqual(status, 200, result)
+            body = dict(token=result['token'],pwuser='example',pwpwd='privatepw',lgt='2',question='1',answer='privateanswer',qanswer='reply')
+            status, result = self.login_request('finish', body)
+            self.assertEqual(status, 200, result)
+            self.assertNotIn('newsession', str(result))
+            self.assertEqual(self.login_request('finish', body)[0], 400)
+            post.assert_called_once()
+        stored = json.loads(Path(self.plugin.config_path).read_text(encoding='utf-8'))
+        self.assertEqual(stored['settings'], {'cookie':'winduser=newsession'})
+        self.assertNotIn('private', str(stored))
+        self.assertFalse(stored['use_proxy'])
+
+    def test_login_denied(self):
+        original = self.plugin.get_config()
+        with patch.object(task.requests.Session,'get',return_value=Mock(status_code=403,headers={'cf-mitigated':'challenge'})):
+            status, result = self.login_request('begin', {})
+            self.assertEqual(status,400)
+            self.assertIn('访问验证',result['message'])
+            self.assertEqual(original, self.plugin.get_config())
+
     def test_global_proxy(self):
         runtime = self.app['runtime_config']
         save = self.app['save_proxy']

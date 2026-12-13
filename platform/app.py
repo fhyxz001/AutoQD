@@ -192,8 +192,8 @@ class Task:
 
     def save_config(self, cfg):
         with self.lock:
-            self.config = cfg
             atomic_write_json(self.config_path, cfg)
+            self.config = cfg
 
     def get_config(self):
         with self.lock:
@@ -573,6 +573,24 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
       <span>任务设置</span>
       <button type="button" class="btn mini" onclick="addCustomField()">+ 新增字段</button>
     </div>
+    <details id="loginPanel" hidden><summary>账号密码登录 · 手动验证</summary>
+      <form id="loginForm" style="padding:0 14px 14px" autocomplete="off">
+        <p class="hint">先获取验证图片。仅在 HTTPS 或可信内网使用，登录成功将立即替换 Cookie 并保存代理开关，不保存密码及答案。</p>
+        <div class="field"><label>登录方式<select name="lgt"><option value="0">用户名</option><option value="2">电子邮箱</option></select></label></div>
+        <div class="field"><label>账号<input name="pwuser" required maxlength="60"></label></div>
+        <div class="field"><label>密码<input name="pwpwd" type="password" required autocomplete="off"></label></div>
+        <div class="field"><label>安全问题<select name="question" onchange="securityFields()">
+          <option value="0">无安全问题</option><option value="1">我爸爸的出生地</option><option value="2">我妈妈的出生地</option><option value="3">我的小学校名</option><option value="4">我的中学校名</option><option value="5">我最喜欢的运动</option><option value="6">我最喜欢的歌曲</option><option value="7">我最喜欢的电影</option><option value="8">我最喜欢的颜色</option><option value="-1">自定义问题</option>
+        </select></label></div>
+        <div class="field" hidden><label>自定义问题<input name="customquest"></label></div>
+        <div class="field" hidden><label>安全问题答案<input name="answer" type="password"></label></div>
+        <button type="button" class="btn" id="getImage" onclick="loginStep('begin')">获取 / 刷新验证图片</button>
+        <img id="loginImage" hidden style="max-width:100%;vertical-align:middle" alt="萌享验证问答">
+        <div class="field"><label>验证问答<input name="qanswer" required placeholder="按图片内容填写答案，3 分钟有效"></label></div>
+        <button type="submit" class="btn primary" id="loginSubmit" disabled>登录并保存会话</button>
+        <p id="loginResult" role="status"></p>
+      </form>
+    </details>
     <div id="mSettings"></div>
     <div id="mDiagnostic" hidden>
       <button type="button" class="btn" id="mTest" onclick="testConnection()">测试连接</button>
@@ -707,6 +725,8 @@ function openModal(name) {
   const t = state.tasks.find(x => x.name === name);
   if (!t) return;
   editName = name;
+  clearLogin();
+  byId('loginPanel').hidden=!t.can_login;
   resetTest();
   document.getElementById('mDiagnostic').hidden = !t.can_diagnose;
   removedSettings = [];
@@ -768,6 +788,53 @@ function removeCustomField(btn) {
   row.remove();
 }
 
+let loginToken='', loginVersion=0;
+function securityFields() {
+  const fields=byId('loginForm').elements;
+  for(const key of ['customquest','answer']) {
+    const show=key==='answer'?fields.question.value!=='0':fields.question.value==='-1';
+    fields[key].closest('.field').hidden=!show;
+    fields[key].disabled=!show;
+    fields[key].required=show;
+    if(!show) fields[key].value='';
+  }
+}
+function clearLogin() {
+  loginVersion++; loginToken='';
+  byId('loginPanel').open=false;
+  byId('loginForm').reset(); securityFields();
+  byId('loginImage').hidden=true; byId('loginImage').removeAttribute('src');
+  byId('loginSubmit').disabled=true; byId('getImage').disabled=false;
+  byId('loginResult').textContent='';
+}
+byId('mProxy').addEventListener('change',clearLogin);
+byId('loginForm').onsubmit=e=>{e.preventDefault();loginStep('finish');};
+async function loginStep(step) {
+  const v=++loginVersion, form=byId('loginForm'), result=byId('loginResult');
+  const begin=step==='begin';
+  const body=begin?{}:Object.fromEntries(new FormData(form));
+  body.token=loginToken; body.use_proxy=byId('mProxy').checked;
+  loginToken=''; byId('loginImage').hidden=true;
+  byId('getImage').disabled=byId('loginSubmit').disabled=true;
+  result.textContent=begin?'正在获取验证图片…':'正在登录并核对个人中心…';
+  form.elements.qanswer.value='';
+  if(!begin){form.elements.pwpwd.value='';form.elements.answer.value='';}
+  try {
+    const data=await postJson('/api/login/moeshare/'+step,body);
+    if(v!==loginVersion)return;
+    if(begin){
+      loginToken=data.token; byId('loginImage').src=data.image; byId('loginImage').hidden=false;
+      byId('loginSubmit').disabled=false; result.textContent='';
+    }else{
+      form.reset();securityFields();resetTest();
+      const input=document.querySelector('#mSettings [data-setting="cookie"]');
+      input.value='';input.placeholder='已保存，留空不修改';
+      result.textContent=data.message; await refresh();
+    }
+  }catch(err){if(v===loginVersion)result.textContent=err.message;}
+  finally{if(v===loginVersion)byId('getImage').disabled=false;}
+}
+
 function resetTest() {
   testVersion++;
   document.getElementById('mTest').disabled = false;
@@ -798,7 +865,7 @@ async function testConnection() {
   }
 }
 
-function closeModal() { resetTest(); document.getElementById('overlay').classList.remove('show'); }
+function closeModal() { clearLogin(); resetTest(); document.getElementById('overlay').classList.remove('show'); }
 
 async function saveConfig() {
   const task = state.tasks.find(x => x.name === editName);
@@ -883,6 +950,39 @@ class Handler(BaseHTTPRequestHandler):
                 return
             task.push_action("run")
             self._send_json(200, {"ok": True, "message": "已触发, 请稍后刷新查看结果"})
+        elif path in ('/api/login/moeshare/begin', '/api/login/moeshare/finish'):
+            task = TASKS.get('moeshare')
+            if not task or not callable(getattr(task.module, 'begin_login', None)):
+                self._send_json(404, {'ok': False, 'message': '请先更新萌享任务脚本'})
+                return
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if self.headers.get_content_type() != 'application/json' or not 0 < length <= 8192:
+                    raise ValueError
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict) or not isinstance(body.get('use_proxy'), bool):
+                    raise ValueError
+            except ValueError:
+                self._send_json(400, {'ok': False, 'message': '登录请求格式错误'})
+                return
+            try:
+                proxy = runtime_config(task, {'use_proxy':body['use_proxy'], 'settings':{}})['settings']['proxy']
+                if path.endswith('/begin'):
+                    result = task.module.begin_login(proxy)
+                else:
+                    cookie = task.module.finish_login(proxy, body)
+                    with task.lock:
+                        cfg = task.get_config()
+                        cfg['settings']['cookie'] = cookie
+                        cfg['use_proxy'] = body['use_proxy']
+                        task.save_config(cfg)
+                        task.push_action('config')
+                    result = {'message':'登录成功，已保存会话。可点击测试连接复核。'}
+            except Exception as exc:
+                message = str(exc) if type(exc) is ValueError else '登录请求或会话保存失败，请检查网络和配置目录权限'
+                self._send_json(400, {'ok':False,'message':message})
+                return
+            self._send_json(200, {'ok':True, **result})
         elif path == '/api/proxy':
             try:
                 length = int(self.headers.get('Content-Length', 0))
@@ -960,6 +1060,7 @@ def build_state():
             "secret_set": secret_set,
             "settings_schema": schema,
             "can_diagnose": callable(getattr(task.module, 'diagnose', None)),
+            'can_login': task.name == 'moeshare' and callable(getattr(task.module, 'begin_login', None)),
             'supports_proxy': bool(getattr(task.module, 'SUPPORTS_PROXY', False)),
             'use_proxy': bool(cfg.get('use_proxy')),
             "next_run": task.next_run,
