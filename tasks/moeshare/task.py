@@ -1,0 +1,354 @@
+"""萌享 MoeShare：复用浏览器 Cookie，在个人中心确认每日打卡状态。"""
+
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
+
+
+HOME = 'https://moeshare.cc/u.php'
+PUNCH = 'https://moeshare.cc/jobcenter.php'
+JOB_LIST = PUNCH + '?action=list'
+JOB_APPLIED = PUNCH + '?action=applied'
+PROFILE = 'https://moeshare.cc/profile.php'
+SHOP = PROFILE + '?action=toolcenter'
+PAY = 'https://moeshare.cc/userpay.php'
+BOX = SHOP + '&job=mytool'
+MB_REWARD = {29: 15, 30: 25, 31: 30, 32: 40, 36: 60, 33: 70}
+AWARDS = [(31, 33, '全满勤奖'), (30, 36, '满勤奖'), (27, 32, '满勤安慰奖'),
+          (24, 31, '大半勤奖'), (20, 30, '中半勤奖'), (15, 29, '小半勤奖')]
+SETTINGS = [
+    {
+        'key': 'cookie', 'label': '萌享 Cookie', 'type': 'password', 'required': True,
+        'help': '登录 moeshare.cc 后复制个人中心 u.php 请求头中的 Cookie 值，过期后重新填写。',
+    },
+]
+
+
+class HomePage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_script = False
+        self.uid = None
+        self.verify = None
+        self.done = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'script':
+            self.in_script = True
+        elif tag == 'button':
+            button = dict(attrs)
+            classes = (button.get('class') or '').split()
+            if 'card_old' in classes and 'disabled' in button:
+                self.done = True
+            elif 'disabled' not in button and (button.get('id') == 'punch'
+                    or 'punchJob(' in (button.get('onclick') or '')):
+                self.done = False
+
+    def handle_endtag(self, tag):
+        if tag == 'script':
+            self.in_script = False
+
+    def handle_data(self, data):
+        if not self.in_script:
+            return
+        uid = re.search(r'''\bvar\s+winduid\s*=\s*['"]?(\d+)''', data)
+        verify = re.search(r'''\bvar\s+verifyhash\s*=\s*['"](\w+)['"]''', data)
+        if uid:
+            self.uid = int(uid[1])
+        if verify:
+            self.verify = verify[1]
+
+
+def _check(response):
+    if response.status_code != 200:
+        raise ValueError(f'萌享返回 HTTP {response.status_code}，请检查登录状态及站点访问限制')
+
+
+def _home(session):
+    response = session.get(HOME, timeout=20, allow_redirects=False)
+    _check(response)
+    page = HomePage()
+    page.feed(response.content.decode('utf-8', errors='replace'))
+    if not page.uid:
+        raise ValueError('未识别到登录用户，请更新萌享 Cookie 或检查个人中心是否可访问')
+    if page.done is None:
+        raise ValueError('未识别到每日打卡按钮，请检查个人中心页面')
+    return page
+
+
+class MarketPage(HomePage):
+    def __init__(self):
+        super().__init__()
+        self.text = []
+        self.items = []
+        self.forms = []
+        self.form = None
+        self.integral_start = None
+        self.integrals = []
+        self.job_buttons = set()
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        attr = dict(attrs)
+        if tag == 'a' and 'disabled' not in attr:
+            classes = attr.get('class', '').split()
+            if attr.get('id') == 'apply_54' and 'tasks_apply' in classes:
+                self.job_buttons.add('apply')
+            if attr.get('id') == 'gain_54' and not any(c.endswith('_old') for c in classes):
+                self.job_buttons.add('gain')
+        if tag == 'ul' and 'user-integral' in attr.get('class', '').split():
+            self.integral_start = len(self.text)
+        if tag in ('tr', 'p', 'li', 'br', 'div'):
+            self.text.append('\n')
+        if tag == 'div' and 'toolItem' in attr.get('class', '').split():
+            self.items.append((len(self.text), []))
+        if tag == 'a' and self.items:
+            self.items[-1][1].append(urljoin(SHOP, attr.get('href', '')))
+        if tag == 'form' and attr.get('method', '').lower() == 'post':
+            self.form = (attr.get('action', ''), [])
+            self.forms.append(self.form)
+        if self.form and tag in ('input', 'select', 'textarea', 'button') and 'disabled' not in attr:
+            self.form[1].append(attr)
+
+    def handle_endtag(self, tag):
+        super().handle_endtag(tag)
+        if tag == 'ul' and self.integral_start is not None:
+            self.integrals.extend(''.join(self.text[self.integral_start:]).splitlines())
+            self.integral_start = None
+        if tag == 'form':
+            self.form = None
+
+    def handle_data(self, data):
+        if self.in_script:
+            super().handle_data(data)
+        else:
+            self.text.append(re.sub(r'\s+', '', data))
+
+
+def _market(session, url, uid):
+    response = session.get(url, timeout=20, allow_redirects=False)
+    _check(response)
+    page = MarketPage()
+    page.feed(response.content.decode('utf-8', errors='replace'))
+    if page.uid != uid:
+        raise ValueError('页面登录状态或用户不一致')
+    return page
+
+
+def _balance(rows, currency):
+    values = [m[1] for row in rows if (m := re.fullmatch(rf'{currency}[:：](\d+)', row))]
+    if len(values) != 1:
+        raise ValueError(f'无法从积分页确认「{currency}」余额，请检查 userpay.php')
+    return int(values.pop())
+
+
+def _job_page(session, uid, url):
+    page = _market(session, url, uid)
+    text = ''.join(page.text)
+    if '任务中心' not in text or (page.job_buttons and '本月打卡补贴' not in text):
+        raise ValueError('无法确认任务中心的打卡补贴')
+    return page
+
+
+def _job_submit(session, page, action):
+    if not page.verify or action not in page.job_buttons:
+        raise ValueError('补贴操作不可用，未提交')
+    response = session.post(
+        PUNCH, params={'action': action, 'verify': page.verify}, data={'id': '54', 'step': '2'},
+        headers={'Referer': JOB_LIST if action == 'apply' else JOB_APPLIED,
+                 'X-Requested-With': 'XMLHttpRequest'}, timeout=20, allow_redirects=False,
+    )
+    _check(response)
+    return response.content.decode('utf-8', errors='replace')
+
+
+def _subsidy(session, uid):
+    # 720 小时是滚动周期；以站点按钮为准，也能接续上次中断的申请。
+    applied = _job_page(session, uid, JOB_APPLIED)
+    if 'gain' not in applied.job_buttons:
+        available = _job_page(session, uid, JOB_LIST)
+        if 'apply' not in available.job_buttons:
+            return '补贴暂不可领'
+    before = _balance(_market(session, PAY, uid).integrals, '本月打卡')
+    if 'gain' not in applied.job_buttons:
+        reply = _job_submit(session, available, 'apply')
+        balance = _balance(_market(session, PAY, uid).integrals, '本月打卡')
+        if balance == before + 3:
+            return f'打卡补贴 +3（{before} → {balance}）'
+        if balance != before:
+            raise ValueError('申请后余额变化异常，请核对积分日志')
+        applied = _job_page(session, uid, JOB_APPLIED)
+        if 'gain' not in applied.job_buttons:
+            if re.search(r'冷却|已领取|已完成|间隔|下次申请|还需等待|后才可|后才能', reply):
+                return '补贴暂不可领'
+            raise ValueError('补贴未到账且未找到领奖按钮，请检查「我申请的」')
+    _job_submit(session, applied, 'gain')
+    balance = _balance(_market(session, PAY, uid).integrals, '本月打卡')
+    if balance != before + 3:
+        raise ValueError('补贴 +3 未确认，请核对积分日志')
+    return f'打卡补贴 +3（{before} → {balance}）'
+
+
+def _owned(session, uid, award):
+    _, item_id, name = award
+    page = _market(session, BOX, uid)
+    if not re.search(r'共有\d+个可用道具', ''.join(page.text)):
+        raise ValueError('无法识别道具箱')
+    url = f'{SHOP}&job=use&uid={uid}&toolid={item_id}'
+    count = None
+    for i, (start, links) in enumerate(page.items):
+        end = page.items[i+1][0] if i+1 < len(page.items) else len(page.text)
+        text = ''.join(page.text[start:end])
+        if name not in text.splitlines() and url not in links:
+            continue
+        quantities = re.findall(r'拥有数量([1-9]\d*)个', text)
+        if (count is not None or name not in text.splitlines() or links.count(url) != 1
+                or len(quantities) != 1):
+            raise ValueError(f'{name}数量或使用链接异常')
+        count = int(quantities[0])
+    return count or 0, url
+
+
+def _purchase_form(page, award):
+    price, item_id, name = award
+    rows = ''.join(page.text).splitlines()
+    if (name not in rows or f'价格：{price}本月打卡' not in rows
+            or f'积分购买(单价：{price}本月打卡)' not in rows
+            or not any(re.fullmatch(r'库存：[1-9]\d*', row) for row in rows)):
+        raise ValueError('购买页名称、单价、币种或库存不匹配')
+    forms = [inputs for action, inputs in page.forms if action and urljoin(SHOP, action).rstrip('&') == SHOP]
+    if len(forms) != 1:
+        raise ValueError('未找到唯一的道具购买表单')
+    fields = {'job': 'buy', 'step': '2', 'id': str(item_id), 'buymethod': '0', 'nums': '1'}
+    actual = [(f['name'], f.get('value')) for f in forms[0] if f.get('name')]
+    if sorted(actual, key=lambda pair: pair[0]) != sorted(fields.items()):
+        raise ValueError('购买参数已变化，取消兑换')
+    return fields
+
+
+def _today():
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
+def _redeem(session, uid, today):
+    # 先落盘再提交：即使超时或进程重启，也不能盲目再次扣款。
+    root = Path(os.getenv('DATA_DIR', Path(__file__).resolve().parents[2] / 'data'))
+    root.mkdir(parents=True, exist_ok=True)
+    marker = root / f'moeshare_{uid}_{today:%Y%m}.txt'
+    if marker.exists():
+        state = marker.read_text(encoding='utf-8')
+        if state.startswith('已兑换'):
+            return state
+        raise ValueError(f'上次购买或使用结果待核实，请核对道具箱及 {marker.name}，不会重复提交')
+
+    shop = _market(session, SHOP, uid)
+    balance = _balance(_market(session, PAY, uid).integrals, '本月打卡')
+    award = next((a for a in AWARDS if a[0] <= balance), None)
+    if not award:
+        return f'本月打卡 {balance}，不足 15，跳过兑换'
+    price, item_id, name = award
+    url = f'{SHOP}&job=buy&id={item_id}'
+    for i, (start, links) in enumerate(shop.items):
+        if url not in links:
+            continue
+        end = shop.items[i+1][0] if i+1 < len(shop.items) else len(shop.text)
+        item = ''.join(shop.text[start:end])
+        if (name in item.splitlines() and f'价格：{price}[本月打卡]' in item.splitlines()
+                and re.search(r'库存：[1-9]\d*个', item)):
+            break
+    else:
+        raise ValueError(f'{name}价格、币种或库存异常，未兑换')
+    fields = _purchase_form(_market(session, url, uid), award)
+    previous, _ = _owned(session, uid, award)
+    if _today() != today:
+        raise ValueError('日期已变化，取消兑换')
+    with marker.open('x', encoding='utf-8') as f:
+        f.write(f'待确认：{name}，原余额 {balance}，价格 {price}')
+    response = session.post(SHOP + '&', data=fields, headers={'Referer': url}, timeout=20, allow_redirects=False)
+    if response.status_code not in (200, 302, 303):
+        raise ValueError(f'兑换返回 HTTP {response.status_code}，请核对道具箱')
+    rows = _market(session, PAY, uid).integrals
+    remaining = _balance(rows, '本月打卡')
+    if remaining != balance - price or _today() != today:
+        raise ValueError(f'{name}扣款未确认，请核对道具箱，不会重复提交')
+    result = f'已兑换{name} × 1，本月打卡 {balance} → {remaining}'
+    marker.write_text('使用待确认：' + result, encoding='utf-8')
+    before = _balance(rows, 'MB')
+    current, use_url = _owned(session, uid, award)
+    if current != previous + 1 or _today() != today:
+        raise ValueError(f'{result}，未确认当日新增一件，未使用')
+    # 使用链接本身会消耗道具，不跟随跳转，不因提示页文案不同而重试。
+    response = session.get(use_url, headers={'Referer': BOX}, timeout=20, allow_redirects=False)
+    _check(response)
+    after = _balance(_market(session, PAY, uid).integrals, 'MB')
+    final_count, _ = _owned(session, uid, award)
+    if final_count != previous or after - before != MB_REWARD[item_id]:
+        raise ValueError(f'{result}，MB 到账未确认，请检查积分日志，不会重复使用')
+    result += f'；已使用，MB {before} → {after}（+{after-before}）'
+    marker.write_text(result, encoding='utf-8')
+    return result
+
+
+def _finish(session, uid, detail):
+    today = _today()
+    if (today + timedelta(days=1)).day == 1:
+        try:
+            detail += '；' + _redeem(session, uid, today)
+        except OSError as exc:
+            return {'ok': False, 'detail': f'{detail}；月底兑换异常：{type(exc).__name__}，请核对道具箱'}
+        except ValueError as exc:
+            return {'ok': False, 'detail': f'{detail}；月底兑换：{exc}'}
+    return {'ok': True, 'detail': detail}
+
+
+def _after_punch(session, uid, detail):
+    try:
+        subsidy = _subsidy(session, uid)
+    except (requests.RequestException, ValueError) as exc:
+        reason = type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)
+        return {'ok': False, 'detail': f'{detail}；补贴检查失败：{reason}，暂缓兑换'}
+    return _finish(session, uid, f'{detail}；{subsidy}')
+
+
+def run(config):
+    cookie = (config.get('settings', {}).get('cookie') or '').strip()
+    cookie = re.sub(r'^cookie:\s*', '', cookie, flags=re.I)
+    if not cookie:
+        return {'ok': False, 'detail': '未配置萌享 Cookie，请在任务设置中填写'}
+    if not cookie.isascii() or '\r' in cookie or '\n' in cookie or '=' not in cookie:
+        return {'ok': False, 'detail': '请填写有效的萌享 Cookie（单行 name=value; ...）'}
+
+    try:
+        with requests.Session() as session:
+            session.headers['Cache-Control'] = 'no-cache'
+            for item in cookie.split(';'):
+                name, sep, value = item.strip().partition('=')
+                if sep and name:
+                    session.cookies.set(name, value, domain='moeshare.cc', secure=True)
+
+            page = _home(session)
+            if page.done:
+                return _after_punch(session, page.uid, '萌享今日已打卡')
+            if not page.verify:
+                return {'ok': False, 'detail': '个人中心缺少 verifyhash，未提交打卡'}
+
+            response = session.post(
+                PUNCH, params={'action': 'punch', 'verify': page.verify}, data={'step': '2'},
+                headers={'Referer': HOME, 'X-Requested-With': 'XMLHttpRequest'},
+                timeout=20, allow_redirects=False,
+            )
+            _check(response)
+            # phpwind 返回的是供 JS eval 的内容；不执行它，以同一用户的按钮状态为准。
+            after = _home(session)
+            if after.uid == page.uid and after.done:
+                return _after_punch(session, page.uid, '萌享每日打卡成功')
+            return {'ok': False, 'detail': '提交后未确认打卡成功，请检查个人中心'}
+    except requests.RequestException as exc:
+        return {'ok': False, 'detail': f'萌享请求失败：{type(exc).__name__}'}
+    except ValueError as exc:
+        return {'ok': False, 'detail': str(exc)}
